@@ -422,6 +422,8 @@ pub(crate) async fn run_dep_lifecycle_scripts(
     // every 200-package graph for a graph that has 3 allowlisted deps.
     #[derive(Clone)]
     struct BuildJob {
+        dep_path: String,
+        phase: usize,
         name: String,
         registry_name: String,
         version: String,
@@ -551,6 +553,8 @@ pub(crate) async fn run_dep_lifecycle_scripts(
             floor_trusted.push(pkg.spec_key());
         }
         jobs.push(BuildJob {
+            dep_path: dep_path.clone(),
+            phase: 0,
             name: pkg.name.clone(),
             registry_name: pkg.registry_name().to_string(),
             version: pkg.version.clone(),
@@ -564,6 +568,20 @@ pub(crate) async fn run_dep_lifecycle_scripts(
 
     if jobs.is_empty() {
         return Ok(0);
+    }
+
+    let selected: std::collections::BTreeSet<String> =
+        jobs.iter().map(|job| job.dep_path.clone()).collect();
+    let phases = super::delta::dependency_build_phases(graph, &selected);
+    let phase_by_path: std::collections::BTreeMap<&str, usize> = phases
+        .iter()
+        .enumerate()
+        .flat_map(|(phase, paths)| paths.iter().map(move |path| (path.as_str(), phase)))
+        .collect();
+    for job in &mut jobs {
+        job.phase = *phase_by_path
+            .get(job.dep_path.as_str())
+            .expect("every selected lifecycle job must have a build phase");
     }
 
     // Name what the floor let through — the floor must never be a
@@ -629,12 +647,11 @@ pub(crate) async fn run_dep_lifecycle_scripts(
         node_gyp_bootstrap::lazy_shim_bin_dir(&project_bin_dir)?
     });
 
-    // Pass 2 (parallel, bounded): fan out across `child_concurrency`
-    // concurrent workers. Inside one job the three hooks
-    // (preinstall → install → postinstall) still run sequentially —
-    // pnpm's execution model is "at most N packages building in
-    // parallel," not "at most N scripts running," so hook ordering
-    // within a single package is preserved.
+    // Pass 2 (dependency-ordered, parallel within each phase): all jobs are
+    // registered up front so the existing first-error cancellation stays
+    // intact, but a package waits until every selected build in its dependency
+    // phase has finished. Jobs in one phase remain bounded by
+    // `child_concurrency`; hooks within one package stay sequential.
     //
     // Cancellation on first failure uses `JoinSet`, which aborts every
     // outstanding task when it's dropped. A plain `Vec<JoinHandle>`
@@ -646,6 +663,13 @@ pub(crate) async fn run_dep_lifecycle_scripts(
     // waiting for the longest-running one to finish.
     let concurrency = child_concurrency.max(1);
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency));
+    let (phase_tx, phase_rx) = tokio::sync::watch::channel(0usize);
+    let phase_remaining = std::sync::Arc::new(
+        phases
+            .iter()
+            .map(|phase| std::sync::atomic::AtomicUsize::new(phase.len()))
+            .collect::<Vec<_>>(),
+    );
     let project_dir = project_dir.to_path_buf();
     let modules_dir_name = modules_dir_name.to_string();
     let should_restore_side_effects_cache = side_effects_cache.should_restore();
@@ -659,7 +683,13 @@ pub(crate) async fn run_dep_lifecycle_scripts(
         let modules_dir_name = modules_dir_name.clone();
         let node_gyp_bin_dir = node_gyp_bin_dir.clone();
         let jail_policy = jail_policy.clone();
+        let phase_tx = phase_tx.clone();
+        let mut phase_rx = phase_rx.clone();
+        let phase_remaining = phase_remaining.clone();
         let task = crate::dep_chain::scope_current(async move {
+            while *phase_rx.borrow_and_update() < job.phase {
+                phase_rx.changed().await.into_diagnostic()?;
+            }
             let _permit = sem.acquire().await.unwrap();
             if should_restore_side_effects_cache && let Some(cache_entry) = job.cache_entry.clone()
             {
@@ -677,6 +707,12 @@ pub(crate) async fn run_dep_lifecycle_scripts(
                 })?;
                 match restore_result? {
                     SideEffectsCacheRestore::Restored | SideEffectsCacheRestore::AlreadyApplied => {
+                        if phase_remaining[job.phase]
+                            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+                            == 1
+                        {
+                            let _ = phase_tx.send(job.phase + 1);
+                        }
                         return Ok(0);
                     }
                     SideEffectsCacheRestore::Miss => {}
@@ -807,6 +843,9 @@ pub(crate) async fn run_dep_lifecycle_scripts(
                         job.version
                     );
                 }
+            }
+            if phase_remaining[job.phase].fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+                let _ = phase_tx.send(job.phase + 1);
             }
             Ok(ran_here)
         });
