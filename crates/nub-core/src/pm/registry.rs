@@ -586,6 +586,20 @@ fn validate_version(version: &str) -> bool {
 /// Build a [`VersionDist`] from one `versions[X.Y.Z]` entry. `version` is the
 /// resolved key (so callers print the concrete version, never the spec).
 fn dist_from_meta(version: &str, meta: &Value) -> Result<VersionDist> {
+    let bin_subpath = bin_subpath(meta)
+        .with_context(|| format!("version {version} has no resolvable bin entry to run"))?;
+    dist_from_meta_with_bin(version, meta, bin_subpath)
+}
+
+/// Build a dist for an artifact whose runnable file is fixed by the package's
+/// contract rather than declared in `bin`. pnpm 12's platform-specific
+/// `@pnpm/exe.*` optional packages are this shape: each contains `pnpm` (or
+/// `pnpm.exe`) but intentionally declares no package-manager shim entry.
+fn dist_from_meta_with_bin(
+    version: &str,
+    meta: &Value,
+    bin_subpath: PathBuf,
+) -> Result<VersionDist> {
     // The sole construction point of `VersionDist`, so the single chokepoint for
     // the version string before it flows into a store path. The dist-tag branch
     // feeds a raw registry value here; reject anything that could escape the join.
@@ -604,8 +618,6 @@ fn dist_from_meta(version: &str, meta: &Value) -> Result<VersionDist> {
         .to_string();
     let integrity = parse_integrity(dist)
         .with_context(|| format!("version {version} has no usable dist integrity"))?;
-    let bin_subpath = bin_subpath(meta)
-        .with_context(|| format!("version {version} has no resolvable bin entry to run"))?;
     Ok(VersionDist {
         version: version.to_string(),
         tarball,
@@ -748,6 +760,66 @@ pub fn resolve_version_authed(cfg: &RegistryConfig, pkg: &str, spec: &str) -> Re
         serde_json::from_str(&body).with_context(|| format!("parsing packument {url}"))?;
     let mut dist =
         resolve_dist(&packument, spec).with_context(|| format!("resolving {pkg}@{spec}"))?;
+    dist.tarball = rewrite_tarball_origin(&dist.tarball, &cfg.base);
+    Ok(dist)
+}
+
+/// Resolve an exact-version artifact that has no npm `bin` declaration.
+///
+/// This is deliberately narrower than [`resolve_version_authed`]: the caller
+/// supplies an already-resolved exact version and a trusted package-relative
+/// file path. It exists for pnpm 12's `@pnpm/exe.<platform>` optional package,
+/// while preserving the same mirror, auth, version-manifest fast path,
+/// packument fallback, version guard, and dist-integrity requirements as normal
+/// package-manager resolution.
+pub fn resolve_exact_artifact_authed(
+    cfg: &RegistryConfig,
+    pkg: &str,
+    version: &str,
+    bin_subpath: &Path,
+) -> Result<VersionDist> {
+    if semver::Version::parse(version).is_err() {
+        bail!("artifact version {version:?} is not an exact semantic version");
+    }
+    let bin_subpath = safe_bin_subpath(
+        bin_subpath
+            .to_str()
+            .context("artifact bin path is not valid UTF-8")?,
+    )
+    .context("artifact bin path escapes its package directory")?;
+    let base = cfg.base.trim_end_matches('/');
+    let manifest_url = format!("{base}/{pkg}/{version}");
+    match download::fetch_text_accept_auth(&manifest_url, None, cfg.auth.as_ref()) {
+        Ok(body) => {
+            if let Ok(meta) = serde_json::from_str::<Value>(&body)
+                && let Some(resolved) = meta.get("version").and_then(Value::as_str)
+                && resolved == version
+                && let Ok(mut dist) = dist_from_meta_with_bin(resolved, &meta, bin_subpath.clone())
+            {
+                dist.tarball = rewrite_tarball_origin(&dist.tarball, &cfg.base);
+                return Ok(dist);
+            }
+        }
+        Err(e) if e.status.is_none() => {
+            return Err(e.error).with_context(|| format!("fetching {manifest_url}"));
+        }
+        Err(_) => {}
+    }
+
+    let packument_url = format!("{base}/{pkg}");
+    let body =
+        download::fetch_text_accept_auth(&packument_url, Some(CORGI_ACCEPT), cfg.auth.as_ref())
+            .map_err(|e| e.error)
+            .with_context(|| format!("fetching packument {packument_url}"))?;
+    let packument: Value = serde_json::from_str(&body)
+        .with_context(|| format!("parsing packument {packument_url}"))?;
+    let meta = packument
+        .get("versions")
+        .and_then(Value::as_object)
+        .and_then(|versions| versions.get(version))
+        .with_context(|| format!("{pkg}@{version} is absent from the registry packument"))?;
+    let mut dist = dist_from_meta_with_bin(version, meta, bin_subpath)
+        .with_context(|| format!("resolving {pkg}@{version}"))?;
     dist.tarball = rewrite_tarball_origin(&dist.tarball, &cfg.base);
     Ok(dist)
 }
@@ -964,6 +1036,21 @@ mod tests {
             err.contains("unsafe version string"),
             "escaping version must be refused: {err}"
         );
+    }
+
+    #[test]
+    fn exact_artifact_dist_accepts_a_package_without_a_bin_map() {
+        let meta = serde_json::json!({
+            "name": "@pnpm/exe.darwin-arm64",
+            "version": "12.0.0",
+            "dist": {
+                "tarball": "https://registry.npmjs.org/@pnpm/exe.darwin-arm64/-/exe.darwin-arm64-12.0.0.tgz",
+                "integrity": "sha512-NATIVE"
+            }
+        });
+        let dist = dist_from_meta_with_bin("12.0.0", &meta, PathBuf::from("pnpm")).unwrap();
+        assert_eq!(dist.bin_subpath, PathBuf::from("pnpm"));
+        assert_eq!(dist.integrity, Integrity::Sha512("NATIVE".into()));
     }
 
     #[test]

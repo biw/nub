@@ -651,6 +651,64 @@ fn shim_invoked_pnpm_runs_the_pinned_version_for_real() {
     );
 }
 
+/// pnpm 12 publishes a wrapper whose `pnpm` entry is replaced by the platform's
+/// native optional package during preinstall. Nub does not run lifecycle scripts,
+/// so provisioning must perform that replacement itself.
+#[test]
+#[ignore = "network: provisions real pnpm@12.0.0 and its native package"]
+fn shim_invoked_pnpm_12_runs_the_native_pinned_version_for_real() {
+    let work = tmp("e2e-pnpm-12");
+    let proj = work.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(
+        proj.join("package.json"),
+        r#"{"packageManager":"pnpm@12.0.0"}"#,
+    )
+    .unwrap();
+    let cache = work.join("cache");
+    let link = shim_link(&work, "pnpm");
+
+    let path = std::env::var("PATH").unwrap();
+    let (stdout, stderr, code) = run(
+        &link,
+        &["--version"],
+        &proj,
+        &[
+            ("PATH", path.as_str()),
+            ("XDG_CACHE_HOME", cache.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(code, 0, "stderr:\n{stderr}");
+    assert_eq!(
+        stdout.trim(),
+        "12.0.0",
+        "bare pnpm must run the native pinned version, not its wrapper placeholder"
+    );
+
+    let installed = cache.join("nub/pm/pnpm/12.0.0/package");
+    let launcher = std::fs::read(installed.join("pnpm")).unwrap();
+    assert!(
+        launcher.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) || launcher.starts_with(b"\x7fELF"),
+        "the cached pnpm launcher must be the native executable"
+    );
+
+    // The Corepack entry ships in the wrapper but must not participate in Nub's
+    // launch path. Removing it after the cold install leaves the warm invocation
+    // fully functional when Nub executes package/pnpm directly.
+    std::fs::remove_file(installed.join("bin/pnpm.mjs")).unwrap();
+    let (warm_stdout, warm_stderr, warm_code) = run(
+        &link,
+        &["--version"],
+        &proj,
+        &[
+            ("PATH", path.as_str()),
+            ("XDG_CACHE_HOME", cache.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(warm_code, 0, "stderr:\n{warm_stderr}");
+    assert_eq!(warm_stdout.trim(), "12.0.0");
+}
+
 #[test]
 fn empty_path_entry_with_cwd_at_the_shim_does_not_loop() {
     // An empty PATH entry means cwd in POSIX lookup. With cwd == the dir

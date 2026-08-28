@@ -9855,7 +9855,8 @@ fn resolve_provision_declare(
     // the tarball here, compute the sha512 from the verified bytes, then hand that
     // same file to the provisioner instead of letting it re-download. (`dist` was
     // resolved against the project's authed/mirror registry config above — the
-    // contract `provision_pm_from_tarball` requires.)
+    // contract `provision_pm_from_tarball` requires.) pnpm 12's native optional
+    // package is a separate verified artifact.
     // Host-match the registry auth to the resolved tarball before downloading it:
     // a (malicious/MITM) packument's `dist.tarball` can name a foreign host, and
     // the registry `_authToken` must never leave the registry's own origin (N1b).
@@ -9871,7 +9872,7 @@ fn resolve_provision_declare(
         // check here would compare the file to its own digest. The provisioner
         // extracts from `fetched.path` and prints nothing — the `Fetching…` line
         // above is the whole install announce.
-        provision::provision_pm_from_tarball(pm, &dist, &fetched.path, &store)
+        provision::provision_pm_from_tarball(pm, &dist, &fetched.path, &store, cwd)
             .map_err(|e| humanize_transport_error(e, &cfg.base))?;
     }
 
@@ -10718,7 +10719,7 @@ fn shim_plan(
                 Some(&|version: &str| emit_shim_version_line(pm, version)),
             )?;
             let bin = shim::sibling_bin(&prov.bin, bin_entry)?;
-            exec_under_project_node(cwd, bin, args)
+            exec_package_manager(cwd, bin, args)
         }
         ShimDecision::FallThrough { invoked } => {
             // The recursion guard: the next real <invoked> on PATH, skipping
@@ -10749,7 +10750,7 @@ fn shim_plan(
             };
             let prov = nub_core::pm::provision::provision_pm(&pin, &pm_store_root()?, cwd, None)?;
             let bin = shim::sibling_bin(&prov.bin, invoked.bin_entry())?;
-            exec_under_project_node(cwd, bin, args)
+            exec_package_manager(cwd, bin, args)
         }
     }
 }
@@ -10975,6 +10976,21 @@ fn exec_under_project_node(cwd: &Path, bin: PathBuf, args: &[String]) -> Result<
         args: argv,
         env,
     })
+}
+
+/// Build the exec plan for a provisioned package-manager entry. JavaScript PM
+/// bundles keep running under the project's pinned Node; native binaries and
+/// shell aliases (pnpm 12's `pnpm` / `pnpx`) execute directly.
+fn exec_package_manager(cwd: &Path, bin: PathBuf, args: &[String]) -> Result<ShimPlan> {
+    if is_node_bin(&bin) {
+        exec_under_project_node(cwd, bin, args)
+    } else {
+        Ok(ShimPlan::Exec {
+            program: bin,
+            args: args.to_vec(),
+            env: Vec::new(),
+        })
+    }
 }
 
 /// The final act: replace this process's image (Unix `exec` — one process, the
@@ -13640,6 +13656,24 @@ mod tests {
         assert!(
             v.ends_with("v8-compile-cache"),
             "the cache dir is nub-owned, got {v}"
+        );
+    }
+
+    #[test]
+    fn native_package_manager_execs_directly() {
+        let dir = pm_tmpdir("native-pm-plan");
+        let native = dir.join(if cfg!(windows) { "pnpm.exe" } else { "pnpm" });
+        std::fs::write(&native, b"native").unwrap();
+        let args = vec!["--version".to_string()];
+
+        let plan = exec_package_manager(&dir, native.clone(), &args).unwrap();
+        assert_eq!(
+            plan,
+            ShimPlan::Exec {
+                program: native,
+                args,
+                env: Vec::new(),
+            }
         );
     }
 

@@ -8,10 +8,10 @@
 //! content-addressed (by-digest) store; integrity is verified once, at install,
 //! BEFORE extraction.
 //!
-//! [`provision_pm`] returns only the path + version. The caller execs the bin
-//! under the *project's* resolved/provisioned Node (`discover_node` /
-//! `discover_or_provision_node`) — never the shell's `node` — so a pinned PM never
-//! runs against an unpinned runtime.
+//! [`provision_pm`] returns only the path + version. The caller runs JavaScript
+//! PM entries under the *project's* resolved/provisioned Node and executes native
+//! entries directly. pnpm 12 is the latter: its wrapper is completed with the
+//! platform-specific `@pnpm/exe.*` package during provisioning.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -70,11 +70,13 @@ fn store_version_dir(pm_store: &Path, version: &str) -> Result<PathBuf> {
 ///      satisfying version (announced on stderr; a dist-tag has no offline
 ///      answer and surfaces the fetch error),
 ///   4. cache-check the resolved version (silent hit),
-///   5. download into a sibling temp dir (cleaned up by the [`WorkGuard`]),
+///   5. download into a sibling temp dir (and, for pnpm 12, download its native
+///      optional package), cleaned up by the [`WorkGuard`],
 ///   6. verify integrity BEFORE extraction (executables landing on disk): the
 ///      pin's embedded hash when present (the registry-independent trust
-///      anchor), then the registry's dist integrity,
-///   7. extract the `.tgz` and atomically `rename` into place,
+///      anchor), then every downloaded artifact's registry dist integrity,
+///   7. extract the `.tgz`, install pnpm 12's native binary when applicable, and
+///      atomically `rename` into place,
 ///   8. `Using…` / `Installing…` / `Installed…` on STDERR (see [`install`]).
 ///
 /// `pin.version` must be present — a [`PmPin`] with no version can't be
@@ -120,7 +122,7 @@ pub fn provision_pm_announced(
     // 2. Exact pin + cached install → done, zero network. The bin path comes from
     // the cached package's own manifest (same `name`/`bin` shape as the packument).
     if semver::Version::parse(spec).is_ok() {
-        if let Some(bin) = cached_bin(&pm_store, spec) {
+        if let Some(bin) = cached_bin(pm, &pm_store, spec) {
             // Warm cache: the concrete version is `spec` itself. Fire the hook so
             // the shim header still prints, then return silently (no `Installing…`).
             if let Some(cb) = on_resolved {
@@ -149,7 +151,7 @@ pub fn provision_pm_announced(
     if is_tag
         && let Some((version, age)) = read_tag_resolution(&pm_store, &cfg.base, spec)
         && age <= TAG_TTL
-        && let Some(bin) = cached_bin(&pm_store, &version)
+        && let Some(bin) = cached_bin(pm, &pm_store, &version)
     {
         if let Some(cb) = on_resolved {
             cb(&version);
@@ -172,10 +174,11 @@ pub fn provision_pm_announced(
         // should never be silent.
         Err(err) if semver::Version::parse(spec).is_err() => {
             let fallback = if is_tag {
-                read_tag_resolution(&pm_store, &cfg.base, spec)
-                    .and_then(|(version, _)| cached_bin(&pm_store, &version).map(|b| (version, b)))
+                read_tag_resolution(&pm_store, &cfg.base, spec).and_then(|(version, _)| {
+                    cached_bin(pm, &pm_store, &version).map(|b| (version, b))
+                })
             } else {
-                best_cached_match(&pm_store, spec)
+                best_cached_match(pm, &pm_store, spec)
             };
             match fallback {
                 Some((version, bin)) => {
@@ -201,7 +204,7 @@ pub fn provision_pm_announced(
 
     let final_dir = store_version_dir(&pm_store, &dist.version)?;
     let bin = final_dir.join("package").join(&dist.bin_subpath);
-    if bin.is_file() {
+    if launcher_ready(pm, &dist.version, &bin) {
         return Ok(ProvisionedPm {
             bin,
             version: dist.version,
@@ -219,6 +222,7 @@ pub fn provision_pm_announced(
         // token must never leave the registry's own origin (N1b). The packument
         // fetch above already used the full `cfg.auth`.
         registry::auth_for_tarball(&cfg, &dist.tarball),
+        &cfg,
         resolved_from,
         on_resolved.is_some(),
     )?;
@@ -235,12 +239,12 @@ pub fn provision_pm_announced(
 /// than re-downloading them; the double-download this kills was the cold-cache bug,
 /// 2026-06-11).
 ///
-/// Same cache posture and store layout as [`provision_pm`], minus the network: the
-/// exact version cache-checks `<store_root>/pm/<pm>/<version>/` first and returns a
-/// silent hit (a warm `use` re-pin stays zero-cost — the lockfile/declaration
-/// writes the caller does afterward are unchanged); a miss extracts+places the
-/// supplied `tarball` (already integrity-verified by the caller, so this path does
-/// NOT re-verify — see the contract below) into the version-addressed store.
+/// Same cache posture and store layout as [`provision_pm`]: the exact version
+/// cache-checks `<store_root>/pm/<pm>/<version>/` first and returns a silent hit.
+/// A miss extracts+places the supplied wrapper `tarball` without downloading it
+/// again. pnpm 12 additionally resolves, downloads, and verifies the matching
+/// platform-native optional package because those bytes are separate from the
+/// wrapper tarball.
 ///
 /// CONTRACT — the caller MUST, before calling:
 ///   1. resolve `dist` against the same registry config provisioning would use
@@ -248,8 +252,9 @@ pub fn provision_pm_announced(
 ///   2. download `tarball` from `dist.tarball` and verify it against
 ///      `dist.integrity` (and, where a pin hash exists, it was computed from these
 ///      same verified bytes). This function trusts the file; it re-verifies
-///      nothing. It exists ONLY to avoid a second download of bytes the caller
-///      already has and already verified — every other caller must keep using the
+///      nothing. `project_root` supplies the registry/mirror/auth configuration
+///      for pnpm 12's native package. This entry exists only to avoid a second
+///      download of the wrapper bytes; every other caller must keep using the
 ///      network [`provision_pm`] entry, which downloads + verifies itself.
 ///
 /// No `Using…/Installing…/Installed…` block is printed: the caller (`nub pm use`)
@@ -260,6 +265,7 @@ pub fn provision_pm_from_tarball(
     dist: &VersionDist,
     tarball: &Path,
     store_root: &Path,
+    project_root: &Path,
 ) -> Result<ProvisionedPm> {
     let pm_store = store_root.join("pm").join(pm.to_string());
     let final_dir = store_version_dir(&pm_store, &dist.version)?;
@@ -267,14 +273,48 @@ pub fn provision_pm_from_tarball(
 
     // Cache hit on the exact resolved version → done, zero work (the warm re-pin
     // case: `use` on a version already in the store extracts nothing).
-    if bin.is_file() {
+    if launcher_ready(pm, &dist.version, &bin) {
         return Ok(ProvisionedPm {
             bin,
             version: dist.version.clone(),
         });
     }
 
-    place_verified_tarball(pm, dist, &pm_store, &final_dir, tarball)?;
+    let mut native_guard = None;
+    let native_tarball = if pnpm_needs_native_binary(pm, &dist.version) {
+        static NEXT_NATIVE_WORK: AtomicU64 = AtomicU64::new(0);
+        let sequence = NEXT_NATIVE_WORK.fetch_add(1, Ordering::Relaxed);
+        let work = pm_store.join(format!(
+            ".tmp-native-{}-{}-{sequence}",
+            dist.version,
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&work).with_context(|| {
+            format!(
+                "cannot create the package-manager store dir {} — its parent is missing or \
+                 read-only (set XDG_CACHE_HOME to a writable path)",
+                work.display()
+            )
+        })?;
+        native_guard = Some(WorkGuard(work.clone()));
+        Some(download_pnpm_native_tarball(
+            &registry::registry_config(project_root),
+            &dist.version,
+            &work,
+        )?)
+    } else {
+        None
+    };
+
+    place_verified_tarball(
+        pm,
+        dist,
+        &pm_store,
+        &final_dir,
+        tarball,
+        native_tarball.as_deref(),
+    )?;
+    drop(native_guard);
     Ok(ProvisionedPm {
         bin,
         version: dist.version.clone(),
@@ -369,12 +409,172 @@ fn record_tag_resolution(pm_store: &Path, registry_base: &str, tag: &str, versio
 /// when the version isn't cached (or its install is unreadable/incomplete —
 /// callers then take the network path, whose installer repairs only that
 /// incomplete version entry from verified staging).
-fn cached_bin(pm_store: &Path, version: &str) -> Option<PathBuf> {
+fn cached_bin(pm: super::Pm, pm_store: &Path, version: &str) -> Option<PathBuf> {
     let pkg_dir = pm_store.join(version).join("package");
     let raw = std::fs::read_to_string(pkg_dir.join("package.json")).ok()?;
     let manifest: serde_json::Value = serde_json::from_str(crate::strip_utf8_bom(&raw)).ok()?;
     let bin = pkg_dir.join(registry::bin_subpath(&manifest)?);
-    bin.is_file().then_some(bin)
+    launcher_ready(pm, version, &bin).then_some(bin)
+}
+
+/// pnpm 12's top-level package ships a placeholder `pnpm` file and relies on a
+/// preinstall script to replace it with its platform-native optional package.
+/// Nub deliberately does not run package lifecycle scripts, so it reproduces
+/// that one installation step during extraction.
+fn pnpm_needs_native_binary(pm: super::Pm, version: &str) -> bool {
+    pm == super::Pm::Pnpm
+        && semver::Version::parse(version).is_ok_and(|version| version.major >= 12)
+}
+
+/// A pnpm 12 cache entry is complete only when the declared launcher is a native
+/// executable, not merely the published placeholder file. The ordinary PM store
+/// trusts a present launcher; this extra format check is the pnpm 12 install
+/// invariant and also repairs cache entries created by older Nub builds.
+fn launcher_ready(pm: super::Pm, version: &str, launcher: &Path) -> bool {
+    if !launcher.is_file() {
+        return false;
+    }
+    !pnpm_needs_native_binary(pm, version) || has_native_executable_magic(launcher)
+}
+
+fn has_native_executable_magic(path: &Path) -> bool {
+    use std::io::Read as _;
+
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    if file.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    magic.starts_with(b"MZ")
+        || magic == *b"\x7fELF"
+        || matches!(
+            magic,
+            [0xfe, 0xed, 0xfa, 0xce]
+                | [0xce, 0xfa, 0xed, 0xfe]
+                | [0xfe, 0xed, 0xfa, 0xcf]
+                | [0xcf, 0xfa, 0xed, 0xfe]
+                | [0xca, 0xfe, 0xba, 0xbe]
+                | [0xbe, 0xba, 0xfe, 0xca]
+                | [0xca, 0xfe, 0xba, 0xbf]
+                | [0xbf, 0xba, 0xfe, 0xca]
+        )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PnpmNativeTarget {
+    package: &'static str,
+    binary: &'static str,
+}
+
+fn pnpm_native_target() -> Result<PnpmNativeTarget> {
+    let package = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => "@pnpm/exe.win32-x64",
+        ("windows", "aarch64") => "@pnpm/exe.win32-arm64",
+        ("macos", "x86_64") => "@pnpm/exe.darwin-x64",
+        ("macos", "aarch64") => "@pnpm/exe.darwin-arm64",
+        ("linux", "x86_64") if cfg!(target_env = "musl") => "@pnpm/exe.linux-x64-musl",
+        ("linux", "aarch64") if cfg!(target_env = "musl") => "@pnpm/exe.linux-arm64-musl",
+        ("linux", "x86_64") => "@pnpm/exe.linux-x64",
+        ("linux", "aarch64") => "@pnpm/exe.linux-arm64",
+        (os, arch) => bail!("pnpm 12 does not publish a native binary for {os}-{arch}"),
+    };
+    Ok(PnpmNativeTarget {
+        package,
+        binary: if cfg!(windows) { "pnpm.exe" } else { "pnpm" },
+    })
+}
+
+fn download_pnpm_native_tarball(
+    cfg: &registry::RegistryConfig,
+    version: &str,
+    work: &Path,
+) -> Result<PathBuf> {
+    let target = pnpm_native_target()?;
+    let dist = registry::resolve_exact_artifact_authed(
+        cfg,
+        target.package,
+        version,
+        Path::new(target.binary),
+    )?;
+    let tarball = work.join("pnpm-native.tgz");
+    download::download_to_file_auth(
+        &dist.tarball,
+        &tarball,
+        registry::auth_for_tarball(cfg, &dist.tarball),
+        |_done, _total| {},
+    )
+    .with_context(|| format!("downloading {} {version}", target.package))?;
+    registry::verify_integrity(&tarball, &dist.integrity)
+        .with_context(|| format!("verifying {} {version}", target.package))?;
+    Ok(tarball)
+}
+
+fn install_pnpm_native_binary(package: &Path, native_tarball: &Path) -> Result<()> {
+    let target = pnpm_native_target()?;
+    let native_staging = package
+        .parent()
+        .context("pnpm wrapper package has no staging parent")?
+        .join("pnpm-native");
+    let _ = std::fs::remove_dir_all(&native_staging);
+    let native_root = extract_tgz(native_tarball, &native_staging)?;
+    let native_binary = native_root.join(target.binary);
+    if !native_binary.is_file() {
+        bail!(
+            "the verified {} package is missing {}",
+            target.package,
+            native_binary.display()
+        );
+    }
+
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let destination = package.join("pnpm");
+        std::fs::copy(&native_binary, &destination).with_context(|| {
+            format!(
+                "installing pnpm's native binary at {}",
+                destination.display()
+            )
+        })?;
+        std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("marking {} executable", destination.display()))?;
+    }
+
+    #[cfg(windows)]
+    {
+        let mut bin = serde_json::Map::new();
+        for name in ["pnpm", "pn", "pnpx", "pnx"] {
+            for destination in [package.join(name), package.join(format!("{name}.exe"))] {
+                std::fs::copy(&native_binary, &destination).with_context(|| {
+                    format!(
+                        "installing pnpm's native binary at {}",
+                        destination.display()
+                    )
+                })?;
+            }
+            bin.insert(
+                name.to_string(),
+                serde_json::Value::String(format!("{name}.exe")),
+            );
+        }
+        let manifest_path = package.join("package.json");
+        let raw = std::fs::read_to_string(&manifest_path)
+            .with_context(|| format!("reading {}", manifest_path.display()))?;
+        let mut manifest: serde_json::Value = serde_json::from_str(crate::strip_utf8_bom(&raw))
+            .with_context(|| format!("parsing {}", manifest_path.display()))?;
+        manifest
+            .as_object_mut()
+            .with_context(|| format!("{} is not a JSON object", manifest_path.display()))?
+            .insert("bin".to_string(), serde_json::Value::Object(bin));
+        std::fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)
+            .with_context(|| format!("rewriting {}", manifest_path.display()))?;
+    }
+    std::fs::remove_dir_all(&native_staging)
+        .with_context(|| format!("cleaning {}", native_staging.display()))?;
+    Ok(())
 }
 
 /// True when `version` of `pm` is already extracted and runnable in the store —
@@ -387,7 +587,7 @@ fn cached_bin(pm_store: &Path, version: &str) -> Option<PathBuf> {
 /// means "not present or incomplete" — the caller must then fetch.
 pub fn pm_version_cached(pm: super::Pm, version: &str, store_root: &Path) -> bool {
     let pm_store = store_root.join("pm").join(pm.to_string());
-    cached_bin(&pm_store, version).is_some()
+    cached_bin(pm, &pm_store, version).is_some()
 }
 
 /// The highest cached version satisfying a range spec, with its bin. Offline
@@ -395,7 +595,7 @@ pub fn pm_version_cached(pm: super::Pm, version: &str, store_root: &Path) -> boo
 /// bridge, same highest-match rule, but over the store's version-named dirs
 /// instead of the packument. Non-version dirs (`.tmp-…` work dirs) parse-fail
 /// out of the scan.
-fn best_cached_match(pm_store: &Path, spec: &str) -> Option<(String, PathBuf)> {
+fn best_cached_match(pm: super::Pm, pm_store: &Path, spec: &str) -> Option<(String, PathBuf)> {
     let req = semver::VersionReq::parse(&registry::normalize_range(spec)).ok()?;
     let versions = std::fs::read_dir(pm_store).ok()?;
     let best = versions
@@ -404,7 +604,7 @@ fn best_cached_match(pm_store: &Path, spec: &str) -> Option<(String, PathBuf)> {
         .filter(|v| req.matches(v))
         .max()?
         .to_string();
-    let bin = cached_bin(pm_store, &best)?;
+    let bin = cached_bin(pm, pm_store, &best)?;
     Some((best, bin))
 }
 
@@ -422,6 +622,7 @@ fn install(
     final_dir: &Path,
     pin_hash: Option<&str>,
     auth: Option<&download::Auth>,
+    cfg: &registry::RegistryConfig,
     resolved_from: Option<&str>,
     quiet_using: bool,
 ) -> Result<()> {
@@ -491,7 +692,19 @@ fn install(
     registry::verify_integrity(&tarball, &dist.integrity)
         .with_context(|| format!("verifying {pm} {}", dist.version))?;
 
-    extract_and_place(pm, dist, pm_store, final_dir, &tarball)?;
+    let native_tarball = if pnpm_needs_native_binary(pm, &dist.version) {
+        Some(download_pnpm_native_tarball(cfg, &dist.version, &work)?)
+    } else {
+        None
+    };
+    extract_and_place(
+        pm,
+        dist,
+        pm_store,
+        final_dir,
+        &tarball,
+        native_tarball.as_deref(),
+    )?;
 
     // \r + clear-to-EOL rewrites the Installing line on a TTY (it was printed
     // without a newline there); non-TTY just gets a third line.
@@ -517,6 +730,7 @@ fn extract_and_place(
     pm_store: &Path,
     final_dir: &Path,
     tarball: &Path,
+    native_tarball: Option<&Path>,
 ) -> Result<()> {
     // A sibling work dir on the same filesystem → the place is an atomic rename.
     // (The networked `install` already has one for the download; this stands up
@@ -543,10 +757,13 @@ fn extract_and_place(
     let staging = work.join("staging");
     let top = extract_tgz(tarball, &staging)?;
     normalize_top_dir(&staging, &top)?;
+    if let Some(native_tarball) = native_tarball {
+        install_pnpm_native_binary(&staging.join("package"), native_tarball)?;
+    }
 
     let staging_bin = staging.join("package").join(&dist.bin_subpath);
     let final_bin = final_dir.join("package").join(&dist.bin_subpath);
-    if !staging_bin.is_file() {
+    if !launcher_ready(pm, &dist.version, &staging_bin) {
         bail!(
             "cannot install {pm} {}: the verified package is missing the expected launcher {}",
             dist.version,
@@ -554,7 +771,7 @@ fn extract_and_place(
         );
     }
 
-    if final_bin.is_file() {
+    if launcher_ready(pm, &dist.version, &final_bin) {
         return Ok(());
     }
     if final_dir.exists() {
@@ -566,7 +783,7 @@ fn extract_and_place(
 
     match std::fs::rename(&staging, final_dir) {
         Ok(()) => require_launcher(pm, dist, &final_bin),
-        Err(_) if final_bin.is_file() => Ok(()),
+        Err(_) if launcher_ready(pm, &dist.version, &final_bin) => Ok(()),
         Err(_) if final_dir.exists() => {
             recover_incomplete_version(pm, dist, pm_store, final_dir, &staging)
         }
@@ -582,7 +799,7 @@ fn recover_incomplete_version(
     staging: &Path,
 ) -> Result<()> {
     let final_bin = final_dir.join("package").join(&dist.bin_subpath);
-    if final_bin.is_file() {
+    if launcher_ready(pm, &dist.version, &final_bin) {
         return Ok(());
     }
 
@@ -594,7 +811,7 @@ fn recover_incomplete_version(
     let _quarantine_guard = WorkGuard(quarantine.clone());
     match std::fs::rename(staging, final_dir) {
         Ok(()) => require_launcher(pm, dist, &final_bin),
-        Err(_) if final_bin.is_file() => Ok(()),
+        Err(_) if launcher_ready(pm, &dist.version, &final_bin) => Ok(()),
         Err(e) => Err(e).with_context(|| placement_context(pm, dist, final_dir)),
     }
 }
@@ -611,7 +828,7 @@ fn move_to_unique_quarantine(pm_store: &Path, final_dir: &Path, version: &str) -
 }
 
 fn require_launcher(pm: super::Pm, dist: &VersionDist, launcher: &Path) -> Result<()> {
-    if !launcher.is_file() {
+    if !launcher_ready(pm, &dist.version, launcher) {
         bail!(
             "installing {pm} {} did not produce the expected launcher {}",
             dist.version,
@@ -680,8 +897,9 @@ fn place_verified_tarball(
     pm_store: &Path,
     final_dir: &Path,
     tarball: &Path,
+    native_tarball: Option<&Path>,
 ) -> Result<()> {
-    extract_and_place(pm, dist, pm_store, final_dir, tarball)
+    extract_and_place(pm, dist, pm_store, final_dir, tarball, native_tarball)
 }
 
 /// Rename an extracted tarball's single top-level dir to `package/` when the
@@ -759,6 +977,40 @@ impl Drop for WorkGuard {
 mod tests {
     use super::*;
 
+    fn tmpdir(tag: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "nub-pm-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn fake_native_pnpm() -> &'static [u8] {
+        if cfg!(windows) {
+            b"MZ\0\0fake-pnpm"
+        } else if cfg!(target_os = "linux") {
+            b"\x7fELFfake-pnpm"
+        } else {
+            b"\xcf\xfa\xed\xfefake-pnpm"
+        }
+    }
+
+    fn write_native_pnpm_tgz(archive: &Path, launcher: &[u8]) {
+        use flate2::{Compression, write::GzEncoder};
+
+        let gz = GzEncoder::new(std::fs::File::create(archive).unwrap(), Compression::fast());
+        let mut tar = tar::Builder::new(gz);
+        let path = format!("package/{}", pnpm_native_target().unwrap().binary);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(launcher.len() as u64);
+        header.set_mode(0o755);
+        tar.append_data(&mut header, path, launcher).unwrap();
+        tar.into_inner().unwrap().finish().unwrap();
+    }
+
     /// F0c structural backstop: a legit version stays under the store; an absolute
     /// component (the cross-platform stand-in for the Windows `C:foo` drive-relative
     /// escape, where `Path::join` discards the base) is refused. `validate_version`
@@ -793,6 +1045,61 @@ mod tests {
             ("^9", None),
             "a range is untouched"
         );
+    }
+
+    #[test]
+    fn pnpm_native_installer_replaces_the_wrapper_placeholder() {
+        let dir = tmpdir("pnpm-native");
+        let package = dir.join("package");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("pnpm"), b"This is a placeholder.\n").unwrap();
+        std::fs::write(
+            package.join("package.json"),
+            r#"{"name":"pnpm","bin":{"pnpm":"pnpm","pnpx":"pnpx"}}"#,
+        )
+        .unwrap();
+        assert!(
+            !launcher_ready(Pm::Pnpm, "12.0.0", &package.join("pnpm")),
+            "the published placeholder is not a complete pnpm 12 cache entry"
+        );
+
+        let native_tgz = dir.join("native.tgz");
+        write_native_pnpm_tgz(&native_tgz, fake_native_pnpm());
+        install_pnpm_native_binary(&package, &native_tgz).unwrap();
+
+        assert_eq!(
+            std::fs::read(package.join("pnpm")).unwrap(),
+            fake_native_pnpm()
+        );
+        assert!(launcher_ready(Pm::Pnpm, "12.0.0", &package.join("pnpm")));
+        assert!(
+            package.join("package.json").is_file(),
+            "the wrapper stays intact"
+        );
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mode = std::fs::metadata(package.join("pnpm"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_ne!(mode & 0o111, 0, "the installed native binary is executable");
+        }
+        #[cfg(windows)]
+        {
+            let manifest: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(package.join("package.json")).unwrap())
+                    .unwrap();
+            for name in ["pnpm", "pn", "pnpx", "pnx"] {
+                assert_eq!(manifest["bin"][name], format!("{name}.exe"));
+                assert!(has_native_executable_magic(&package.join(name)));
+                assert!(has_native_executable_magic(
+                    &package.join(format!("{name}.exe"))
+                ));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1223,7 +1530,7 @@ mod tests {
         let dist = fake_pnpm_dist();
 
         // Cold: extracts the supplied tarball into the version-addressed store.
-        let cold = provision_pm_from_tarball(Pm::Pnpm, &dist, &tgz, &store)
+        let cold = provision_pm_from_tarball(Pm::Pnpm, &dist, &tgz, &store, &store)
             .expect("install from the pre-downloaded tarball, no network");
         assert_eq!(cold.version, "9.12.0");
         assert!(
@@ -1235,7 +1542,7 @@ mod tests {
         // cache hit that extracts nothing — it doesn't even need the tarball. Delete
         // the file first to prove the warm path never touches it.
         std::fs::remove_file(&tgz).unwrap();
-        let warm = provision_pm_from_tarball(Pm::Pnpm, &dist, &tgz, &store)
+        let warm = provision_pm_from_tarball(Pm::Pnpm, &dist, &tgz, &store, &store)
             .expect("warm cache hit needs neither network nor the tarball");
         assert_eq!(
             warm, cold,
@@ -1256,7 +1563,7 @@ mod tests {
         std::fs::create_dir_all(final_dir.join("package")).unwrap();
         std::fs::write(final_dir.join("stale-sentinel"), "stale").unwrap();
 
-        let provisioned = provision_pm_from_tarball(Pm::Pnpm, &dist, &tgz, &store)
+        let provisioned = provision_pm_from_tarball(Pm::Pnpm, &dist, &tgz, &store, &store)
             .expect("a verified replacement repairs an incomplete version entry");
         assert_eq!(
             std::fs::read(&provisioned.bin).unwrap(),
@@ -1290,7 +1597,8 @@ mod tests {
                 std::fs::write(winner, b"winner\n").unwrap();
             }
         }));
-        let provisioned = provision_pm_from_tarball(Pm::Pnpm, &fake_pnpm_dist(), &tgz, &store);
+        let provisioned =
+            provision_pm_from_tarball(Pm::Pnpm, &fake_pnpm_dist(), &tgz, &store, &store);
         *BEFORE_INITIAL_RENAME_HOOK.lock().unwrap() = None;
         let provisioned = provisioned.expect("a valid concurrent winner is adopted");
 
@@ -1331,7 +1639,7 @@ mod tests {
 
         std::fs::create_dir_all(final_dir.join("package")).unwrap();
         std::fs::write(final_dir.join("stale-sentinel"), "stale").unwrap();
-        let incumbent_err = provision_pm_from_tarball(Pm::Pnpm, &dist, &tgz, &store)
+        let incumbent_err = provision_pm_from_tarball(Pm::Pnpm, &dist, &tgz, &store, &store)
             .unwrap_err()
             .to_string();
         assert!(
